@@ -19,8 +19,8 @@ changes is "prove it, don't assume it".
 ## Development
 
 ```bash
-pip install -r requirements.txt
-pip install ruff pytest
+python -m venv .venv            # then activate it
+pip install -e ".[dev]"
 ruff check .
 pytest -q
 python main.py --verify tests/fixtures/corrupted_sample.txt   # should FAIL (exit 1)
@@ -33,6 +33,12 @@ node --check userscript/gemini-chat-exporter.user.js
 node --check userscript/console-snippet.js
 ```
 
+`tests/test_userscript.py` only reads the source: version, plain ASCII, order of the save
+steps and a few more rules. Try the rest in a browser, on a mock page with the same
+selectors: a full run, a tab closed halfway followed by a second run, a page that goes on
+showing the previous chat for a few seconds, chats that all start with the same message, and
+a list of several thousand chats.
+
 ## Selectors break - that's expected
 
 Gemini is an undocumented Angular SPA. When Google changes the DOM, update the
@@ -44,8 +50,9 @@ matching rather than emit empty output - keep that behavior.
 
 Semantic Versioning. To release:
 
-1. Bump the version in **both** `gemini_export/__init__.py` and `pyproject.toml`
-   (they must match).
+1. Bump the version in `gemini_export/__init__.py`, `pyproject.toml` **and** the
+   `@version` line of the userscript (a test checks that they match), and where the two
+   READMEs mention it.
 2. Add a `## [X.Y.Z]` section to `CHANGELOG.md`.
 3. Open a PR; once merged, draft a GitHub Release with tag `vX.Y.Z` (the leading
    `v` matters) targeting `master`, body = the changelog section. Publishing the

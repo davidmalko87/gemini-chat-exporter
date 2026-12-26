@@ -58,29 +58,36 @@ def load_config(env_path: str | None = None) -> ExportConfig:
         A validated :class:`ExportConfig`.
 
     Raises:
-        ValueError: if an explicitly provided config fails validation.
+        ValueError: if the file is not UTF-8, or a value cannot be read as a number or
+            fails validation. Using the default instead would silently verify with
+            another threshold than the one that was asked for.
     """
     dotenv_path = Path(env_path) if env_path else Path(".env")
     if dotenv_path.exists():
-        load_dotenv(dotenv_path)
+        try:
+            load_dotenv(dotenv_path)
+        except UnicodeDecodeError as exc:  # ">" in Windows PowerShell 5.1 writes UTF-16
+            raise ValueError(f"{dotenv_path} is not UTF-8 text ({exc.reason})") from exc
 
     def _bool(key: str, default: bool) -> bool:
         return os.getenv(key, str(default)).strip().lower() in ("true", "1", "yes")
 
     def _float(key: str, default: float) -> float:
+        value = os.getenv(key, "").strip()
         try:
-            return float(os.getenv(key, str(default)))
+            return float(value) if value else default
         except ValueError:
-            return default
+            raise ValueError(f"{key} must be a number like 0.02, not {value!r}") from None
 
     def _int(key: str, default: int) -> int:
+        value = os.getenv(key, "").strip()
         try:
-            return int(os.getenv(key, str(default)))
+            return int(value) if value else default
         except ValueError:
-            return default
+            raise ValueError(f"{key} must be a whole number like 5, not {value!r}") from None
 
     config = ExportConfig(
-        output_root=os.getenv("OUTPUT_ROOT", "./out"),
+        output_root=os.getenv("OUTPUT_ROOT") or "./out",
         dup_ratio_fail=_float("DUP_RATIO_FAIL", 0.02),
         min_run=_int("MIN_RUN", 5),
         write_json=_bool("WRITE_JSON", True),

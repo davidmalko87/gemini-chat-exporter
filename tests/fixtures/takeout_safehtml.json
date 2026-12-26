@@ -1,0 +1,22 @@
+[
+  {
+    "header": "Gemini Apps",
+    "title": "Prompted And how do I sort them?",
+    "time": "2025-07-01T09:10:00Z",
+    "products": ["Gemini Apps"],
+    "activityControls": ["Gemini Apps Activity"],
+    "safeHtmlItem": [
+      {"html": "&lt;p&gt;Add &lt;code&gt;-t&lt;/code&gt; &amp;amp; read &amp;lt;man ls&amp;gt;.&lt;/p&gt;"}
+    ]
+  },
+  {
+    "header": "Gemini Apps",
+    "title": "Prompted How do I list files?",
+    "time": "2025-07-01T09:05:00.120Z",
+    "products": ["Gemini Apps"],
+    "activityControls": ["Gemini Apps Activity"],
+    "safeHtmlItem": [
+      {"html": "<p>Use <code>ls</code> &amp; friends:</p>\n<ul>\n  <li>names</li>\n  <li>sizes in &lt;bytes&gt;</li>\n</ul>"}
+    ]
+  }
+]

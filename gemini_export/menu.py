@@ -3,23 +3,26 @@
 
 """A small interactive menu for users who would rather not type CLI flags.
 
-It is intentionally thin: it just gathers a path or two and delegates to the same
-functions the CLI uses, so behavior can never diverge between the two front ends.
-All prompts and output are ASCII-only.
+It is intentionally thin: it just gathers a path or two and calls the CLI's own command
+functions, so both front ends check, print and write the same things. An error is shown
+and leads back to the menu. All prompts and output are ASCII-only.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from . import __version__
-from .cli import configure_console
-from .config import load_config
-from .convert import convert
-from .parsers import load_conversations
-from .reconcile import format_reconcile, reconcile
-from .takeout import import_takeout
-from .verify import format_report, verify_conversations
+from .cli import (
+    build_parser,
+    cmd_convert,
+    cmd_import_takeout,
+    cmd_reconcile,
+    cmd_verify,
+    configure_console,
+)
+from .config import ExportConfig, load_config
 
 _MENU = f"""
 ==================================================
@@ -43,10 +46,24 @@ def _ask(prompt: str) -> str:
         return ""
 
 
+def _run(command: Callable[..., int], cfg: ExportConfig, **answers) -> None:
+    """Run a CLI command with the CLI's default options plus the user's answers."""
+    args = build_parser().parse_args([])
+    vars(args).update(answers)
+    try:
+        command(args, cfg)
+    except (OSError, ValueError) as exc:
+        print(f"  [!] {exc}")
+
+
 def run_menu() -> int:
     """Run the interactive menu loop. Returns a process exit code."""
     configure_console()
-    cfg = load_config()
+    try:
+        cfg = load_config()
+    except ValueError as exc:
+        print(f"[!] {exc}")
+        return 2
     while True:
         print(_MENU)
         choice = _ask("  Select> ")
@@ -57,44 +74,25 @@ def run_menu() -> int:
             path = _ask("  Path to export: ")
             if not _exists(path):
                 continue
-            convs = load_conversations(path)
-            report = verify_conversations(
-                convs, dup_ratio_fail=cfg.dup_ratio_fail, min_run=cfg.min_run
-            )
-            print(format_report(report))
+            _run(cmd_verify, cfg, path=path)
         elif choice == "2":
             path = _ask("  Path to Takeout (.json/.zip/dir): ")
             if not _exists(path):
                 continue
-            convs, stats = import_takeout(path)
-            for key, val in stats.items():
-                print(f"  {key}: {val}")
-            out = _ask(f"  Output dir [{cfg.output_root}]: ") or cfg.output_root
-            report = verify_conversations(convs, dup_ratio_fail=cfg.dup_ratio_fail)
-            convert(convs, out, complete=report.passed)
-            print(f"  Wrote {len(convs)} conversations to {out}")
+            out = _ask(f"  Output dir [{cfg.output_root}]: ")
+            _run(cmd_import_takeout, cfg, path=path, out=out)
         elif choice == "3":
             path = _ask("  Path to export: ")
             if not _exists(path):
                 continue
-            convs = load_conversations(path)
-            report = verify_conversations(
-                convs, dup_ratio_fail=cfg.dup_ratio_fail, min_run=cfg.min_run
-            )
-            print(format_report(report))
-            out = _ask(f"  Output dir [{cfg.output_root}]: ") or cfg.output_root
-            convert(convs, out, complete=report.passed,
-                    verification={"passed": report.passed})
-            print(f"  Wrote {len(convs)} conversations to {out} "
-                  f"(complete={report.passed})")
+            out = _ask(f"  Output dir [{cfg.output_root}]: ")
+            _run(cmd_convert, cfg, path=path, out=out)
         elif choice == "4":
             scraper = _ask("  Path to scraper export: ")
             takeout = _ask("  Path to Takeout export: ")
             if not _exists(scraper) or not _exists(takeout):
                 continue
-            convs = load_conversations(scraper)
-            tconvs, _ = import_takeout(takeout)
-            print(format_reconcile(reconcile(convs, tconvs)))
+            _run(cmd_reconcile, cfg, reconcile=[scraper, takeout])
         else:
             print("  Unknown choice.")
 

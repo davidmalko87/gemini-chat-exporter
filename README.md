@@ -84,12 +84,12 @@ It is **two steps**, and they use two different tools:
 |---|---|---|---|
 | **Userscript / console scraper** (JS) | Full multi-turn transcripts | Undocumented selectors; fragile; *can* lag the UI | Convenient live capture — hardened |
 | **Google Takeout** (Python importer) | Authoritative — Google generates it | Manual export; schema varies; My Activity is prompt-centric | Trustworthy / recovery route |
-| **Verifier** (Python) | — | — | The safety net: catches duplicate-body / stale-page corruption and duplicate ids before you trust an export |
+| **Verifier** (Python) | — | — | The safety net: catches duplicate-body / stale-page corruption, chats that were not captured and duplicate ids before you trust an export |
 
 Use the scraper for convenience, Takeout for ground truth, and **always run the
 verifier** on whatever you get (`--import-takeout` runs it for you on Takeout files).
-`reconcile` diffs the two and lists which corrupt scraper conversations Takeout can
-replace.
+`reconcile` diffs the two and lists which corrupt or failed scraper conversations Takeout
+can replace.
 
 ---
 
@@ -97,14 +97,14 @@ replace.
 
 | Feature | Description |
 |---|---|
-| **Content-identity validation** | The scraper won't save a conversation until the URL id matches the target and the first prompt is present **and differs from the previous one** — the guard the old tool lacked |
+| **Content-identity validation** | The scraper won't save a conversation until the URL id matches the target and the first prompt is present **and differs from what was on screen before** — the guard the old tool lacked. Neighbours that start with the same message ("hi") are saved only after the full waiting time, if the rest of the text differs, and flagged `needs-review` |
 | **Duplicate-body guard** | Each body is SHA-256 hashed; a body identical to the previous one is retried once, then marked `failed` instead of saved |
-| **Streaming writes + resume** | Each conversation is written as one NDJSON line to the file you picked (or buffered and downloaded at the end when there is no save dialog); the file is committed when the run finishes. Already-saved ids are skipped on re-run |
-| **Fail loudly** | Zero sidebar links aborts with a clear error instead of emitting empty output; a chat whose content never renders is marked `failed`, not saved |
-| **Independent verifier** | `--verify` audits any export for duplicate bodies, ratio, contiguous runs and duplicate ids; exits non-zero for cron/CI |
-| **Schema-tolerant Takeout import** | Handles both the My Activity array form and the conversations object form |
+| **Streaming writes + resume** | Each conversation is written as one NDJSON line to the file you picked (or buffered and downloaded at the end when there is no save dialog); the file is committed when the run finishes. Only then do its chats count as saved and are skipped on re-run |
+| **Fail loudly** | Zero sidebar links aborts with a clear error instead of emitting empty output; a chat whose content never renders is marked `failed`, not saved, and fails the verification |
+| **Independent verifier** | `--verify` audits any export for duplicate bodies, ratio, contiguous runs, duplicate ids, chats marked `failed` and damaged files; exits non-zero for cron/CI |
+| **Schema-tolerant Takeout import** | Handles both the My Activity array form and the conversations object form; anything else is an error, not an empty import |
 | **JSON + Markdown + manifest** | Per-conversation files plus `manifest.json` with checksums and a `complete` flag tied to verification |
-| **Reconcile** | Diffs a scraper export against Takeout and flags which corrupt conversations are recoverable |
+| **Reconcile** | Diffs a scraper export against Takeout and flags which corrupt or failed conversations are recoverable |
 
 ---
 
@@ -120,7 +120,7 @@ Python toolkit (verifies + converts).
 2. Open this raw file and click **Install** in the dialog Tampermonkey shows:
    **[gemini-chat-exporter.user.js](https://raw.githubusercontent.com/davidmalko87/gemini-chat-exporter/master/userscript/gemini-chat-exporter.user.js)**
 3. In the Tampermonkey dashboard, confirm the script header reads
-   **`@version 0.1.3`** (or newer). To update later: Tampermonkey ▸ *Check for
+   **`@version 0.1.4`** (or newer). To update later: Tampermonkey ▸ *Check for
    userscript updates*.
 
 > **No userscript manager?** You don't need one. Copy all of
@@ -185,23 +185,28 @@ From a clone, use `python main.py` in place of `gemini-export` — the flags are
 
 1. Open **<https://gemini.google.com/>** and make sure you are **signed in**.
 2. Click the blue **"GCE: Export all"** button in the **bottom-right** of the page.
-3. Watch the button — it walks through these states:
+3. Chrome and Edge open a **save dialog** right away — choose where to put
+   **`gemini_chats.ndjson`**. *(Firefox and Safari have no such dialog; there, or if you
+   cancel it, the file is downloaded at the end instead.)*
+4. Watch the button — it walks through these states:
    - **`GCE: loading list... N`** — it opens the sidebar and scrolls your whole
      chat list (can take a minute for hundreds of chats).
-   - A **save dialog** may appear — choose where to put **`gemini_chats.ndjson`**.
-     *(If it doesn't — your browser lacks the picker, or loading a long list took
-     too long — the file just downloads at the end instead.)*
    - **`GCE: 12/542`** — it exports each conversation in turn. **Keep the tab open
      and in front.** A full history takes roughly **30–45 minutes**.
-4. When it's done you get an alert: *"Done. N saved, M skipped, K failed..."*.
+5. When it's done you get a message: *"Done. N saved in this file, M skipped (saved
+   earlier), K failed, of T chats in the list..."*. Check that **T** looks like your whole
+   chat list. If the file was downloaded, the message also asks whether it arrived (it
+   waits until you are back at the tab): answer **OK** only if it did, because the next run
+   skips the chats in it.
 
 It is built to be safe and unattended-friendly:
 
 - opens the sidebar if collapsed, and **re-opens it if it collapses mid-run**;
 - loads the **full** lazy-paginated list (not just the first page);
-- **skips chats already saved** when you run it again (resume) — but the file is
-  only written when a run finishes, so **keep the tab open until the "Done"
-  alert** (see [Troubleshooting](#troubleshooting) if a run was interrupted);
+- **skips chats already saved** when you run it again (resume). A chat counts as saved
+  only once its file is on disk, which happens when a run finishes: **keep the tab open
+  until the "Done" message** — an interrupted run saves nothing and the next one starts
+  over;
 - **refuses stale or duplicate pages it detects** — those are marked `failed` and
   retried on the next run, instead of silently corrupting your backup.
 
@@ -222,13 +227,25 @@ gemini-export --verify gemini_chats.ndjson
 ```
 
 You want **`RESULT: PASS`**. If it fails, the report names exactly what's wrong
-(duplicate bodies, a stale-page run, duplicate ids) — **don't trust the export
-until it passes**. (`--verify` exits non-zero on failure, so it fits cron/CI. It
-also saves the report as `verify_report.json` in the current folder.)
+(duplicate bodies, a stale-page run, duplicate ids, chats marked `failed`) — **don't
+trust the export until it passes**. It also saves the report as `verify_report.json` in
+the current folder.
 
-A PASS means no corruption was found, not that every chat was captured: chats the
-userscript marked `failed` only show up as a "no model text" warning, so also check
-the *K failed* count in the final alert.
+A PASS means every chat in the file was captured and no corruption was found. It cannot
+know about chats the userscript never saw, so also compare *T chats in the list* in its
+final message with your chat list. A chat with a `needs-review` warning was saved while the
+page was still changing, or although it starts with the same message as the chat before it:
+compare it with the original.
+
+**Exit codes** (for cron/CI) — the same for `--verify`, `--convert` and `--import-takeout`:
+
+| Code | Meaning |
+|---|---|
+| `0` | The export passed the verification |
+| `1` | The verification failed, the export is empty, or a file could not be read or written |
+| `2` | Wrong usage: an empty path (an unset variable), no action, contradictory flags, a bad setting |
+
+`--reconcile` only reports: it exits with `0` whatever it finds, with `1` or `2` for errors.
 
 ### Step 3 — Convert to JSON + Markdown
 
@@ -241,8 +258,13 @@ gemini-export --import-takeout "Takeout/My Activity/Gemini Apps/MyActivity.json"
 ```
 
 You get one `.json` and one `.md` per conversation in `./out/`, plus a
-`manifest.json` (checksums + a `complete` flag). To see which corrupt chats
-Takeout can replace, diff the capture against Takeout:
+`manifest.json` (checksums + a `complete` flag). If the verification fails, the files are
+still written so you can look at them, but `complete` is `false` and the exit code is `1`.
+The manifest is written last: if there is none, the conversion was interrupted. Files of an
+earlier export in the same folder are not deleted; you get a warning with a few of their
+names, so use an empty folder for each export.
+
+To see which corrupt or failed chats Takeout can replace, diff the capture against Takeout:
 
 ```bash
 gemini-export --reconcile gemini_chats.ndjson MyActivity.json
@@ -265,16 +287,16 @@ gemini-export --verify gemini_chats.ndjson --dup-ratio 0.05   # custom duplicate
 
 ```bash
 gemini-export --convert gemini_chats.ndjson --out ./out --md-only   # Markdown only (--json-only: JSON only)
-gemini-export --convert gemini_chats.ndjson --dry-run               # verify and count, write no files
+gemini-export --convert gemini_chats.ndjson --dry-run               # verify and count, write no files (works for all actions)
 gemini-export --import-takeout takeout-export.zip --out ./out       # a Takeout .zip or extracted folder
 ```
 
 **Accepted inputs:** `--verify` / `--convert` read the scraper's `.ndjson`, a JSON
 array (or `{"conversations": [...]}`), or the legacy delimited `.txt` export.
 `--import-takeout` takes `MyActivity.json`, a Takeout `.zip`, or the extracted
-folder — use the `.zip` / folder only when the export contains just *My Activity ▸
-Gemini Apps* (as in the recipe above); otherwise point it at `MyActivity.json`.
-Don't run `--verify` on a Takeout file; `--import-takeout` verifies it for you.
+folder. From a `.zip` / folder it reads the `MyActivity.json` in the Gemini folder; if
+several files could be meant, it stops and lists them so you can pass the right one.
+`--verify` and `--convert` reject a Takeout file; `--import-takeout` verifies it for you.
 
 ### Don't like flags? Use the menu
 
@@ -284,7 +306,7 @@ its help):
 
 ```
 ==================================================
-  Gemini Chat Exporter v0.1.3
+  Gemini Chat Exporter v0.1.4
 ==================================================
   --- Verify ---
   1) Verify / audit an export for corruption
@@ -305,13 +327,16 @@ its help):
 | **"No conversation links found"** | The left sidebar was collapsed (only an issue on v0.1.1 and earlier). **Update to v0.1.3+** — it opens the sidebar automatically. One-off workaround: open the left sidebar so your chats are visible, then click Export. |
 | **Total looks too low** (e.g. `X/333` when you have more chats) | An old version didn't load the lazy-paginated list. **Update to v0.1.2+.** |
 | **Looks stuck; `FAIL` keeps climbing** | On a long run the sidebar collapsed and an old version couldn't recover. **Update to v0.1.3+** (it re-opens the sidebar and continues). |
-| **A few chats marked `failed`** | Normal for very large conversations that don't finish rendering in time. Click **"Export all"** again — it retries only the failures (resume skips the rest). The re-run's file holds **only** the retried chats: keep it next to the first one (saving over `gemini_chats.ndjson` replaces your first capture), then verify and convert it separately (e.g. `--out ./out-retry`). |
-| **A run was interrupted** (tab closed, browser crashed) | The file is only written when a run finishes, but the chats it reached are already remembered as saved, so a re-run would skip them. Before running again, clear the resume state: **F12 ▸ Application ▸ Local Storage ▸ `https://gemini.google.com`** ▸ delete `gce_saved_ids_v1`. |
-| **Where did the file go?** | Wherever you chose in the save dialog. If no save dialog appeared, it's in your **Downloads** as `gemini_chats.ndjson`. |
+| **A few chats marked `failed`** | Normal for very large conversations that don't finish rendering in time. Click **"Export all"** again — it retries only the failures (resume skips the rest). The re-run's file holds **only** the retried chats, so it is called `gemini_chats_<date>-<time>.ndjson`: keep it next to the first one (picking `gemini_chats.ndjson` in the save dialog would erase your first capture), then verify and convert it separately (e.g. `--out ./out-retry`). The first file goes on failing the verification, because those chats really are not in it. |
+| **A run was interrupted** (tab closed, browser crashed) | The file is only written when a run finishes, so nothing of that run was saved. Click **"Export all"** again: it starts over with the same chats. **v0.1.3 or older** remembered the chats of an interrupted run as saved. The first run after the update therefore asks about them: answer **Cancel** to export all chats again. |
+| **You want to export everything again** | The script skips the chats it has saved. Clear that memory first: **F12 ▸ Application** (Firefox: **Storage**) **▸ Local Storage ▸ `https://gemini.google.com`** ▸ delete `gce_saved_ids_v1`. Then give the new file its own name in the save dialog: picking the old one erases it before the new export is complete. |
+| **"STOPPED EARLY"** in the final message | Something went wrong halfway (the message says what). The file holds everything captured before that, and the chats that were not reached are marked `failed` in it. Click **"Export all"** again for the rest. |
+| **Where did the file go?** | Wherever you chose in the save dialog. If no save dialog appeared, it's in your **Downloads** as `gemini_chats.ndjson` (with date and time in the name if the run skipped saved chats). |
 | **`python: command not found`** | Try `python3`, or install **Python 3.10+**. |
 | **`gemini-export: command not found`** | pip put the command in a scripts folder that isn't on your `PATH`. Use `pipx install gemini-chat-exporter` (then `pipx ensurepath` and open a new terminal), or activate the virtual environment you installed it into. From a clone, use `python main.py` instead. |
 | **`error: externally-managed-environment`** | Your system Python (e.g. Debian/Ubuntu, Homebrew) blocks global `pip install` (PEP 668). Use `pipx install gemini-chat-exporter`, or create a virtual environment first: `python3 -m venv .venv`, activate it, then `pip install gemini-chat-exporter`. |
-| **Verify says `FAIL`** | That's the safety net doing its job. Read the report, then re-capture or recover the flagged chats from Takeout before trusting the backup. |
+| **Verify says `FAIL`** | That's the safety net doing its job. Read the report, then re-capture or recover the flagged chats from Takeout before trusting the backup. If chats are marked `failed`, see *A few chats marked `failed`* above. |
+| **`--import-takeout`: "None of the ... records belongs to Gemini Apps"** or **"Unrecognized Takeout JSON shape"** | You passed the activity of another Google product, or a file that is not an activity log (e.g. *Gems*). Use `MyActivity.json` from *My Activity ▸ Gemini Apps*. |
 | **Selectors broke after a Gemini update** | If a capture suddenly returns nothing, Gemini changed its DOM. Update the `CONFIG` selectors at the top of [`userscript/gemini-chat-exporter.user.js`](https://github.com/davidmalko87/gemini-chat-exporter/blob/master/userscript/gemini-chat-exporter.user.js) (or open an issue). |
 
 ---
@@ -325,7 +350,10 @@ its help):
 | `NNNN_<slug>.md` | One readable Markdown transcript per conversation (David / Gemini headers) |
 | `manifest.json` | Per-file SHA-256 checksums, body hashes, counts, and a `complete` flag that is only `true` when verification passed |
 | `verify_report.json` | Full audit from `--verify` / `--validate`, written to the current folder (or `--out DIR`) |
-| `reconcile_report.json` | Counts and the recoverable / corrupt conversation ids from `--reconcile`, written to the current folder (or `--out DIR`) |
+| `reconcile_report.json` | Counts and the recoverable / corrupt or failed conversation ids from `--reconcile`, written to the current folder (or `--out DIR`) |
+
+The files from the Python toolkit are UTF-8 with LF line endings on every platform, so
+`sha256sum` or `Get-FileHash` gives the checksums in `manifest.json`.
 
 ---
 
@@ -338,7 +366,9 @@ exits non-zero. That file is personal data and is not in the repo, so CI runs a
 synthetic regression fixture with the same shape (a duplicated stub in a contiguous run)
 on every push to `master` and every pull request, plus a clean synthetic export that
 must pass. Both fixtures use the
-legacy `.txt` format; there is no NDJSON (scrape-format) fixture yet.
+legacy `.txt` format; the NDJSON (scrape) format is tested with small generated samples.
+The browser scripts have no automated tests beyond a syntax check and a few checks of their
+source, such as the order of the save steps.
 
 Honest framing: the **scraper is best-effort** and depends on undocumented Gemini
 internals; **Google Takeout is the authoritative route** for guaranteed-complete
@@ -354,8 +384,10 @@ These are platform/source constraints, stated honestly — not all of them are f
 
 | Area | Status | Notes |
 |---|---|---|
-| Gemini DOM selectors | Will break over time | Undocumented Angular internals; update `CONFIG` in the userscript when scraping returns nothing. If the sidebar links stop matching, the export aborts with an error; if the conversation content stops matching, chats are marked `failed` (watch the failed count). |
-| Takeout "My Activity" | Prompt-centric | Often one record per prompt and frequently **no model response**; counted and reported (`without_response`). Use the scraper for full transcripts, and `reconcile` to cross-check. |
+| Gemini DOM selectors | Will break over time | Undocumented Angular internals; update `CONFIG` in the userscript when scraping returns nothing. If the sidebar links stop matching, the export aborts with an error; if the conversation content stops matching, chats are marked `failed` and the verification fails. |
+| Takeout "My Activity" | Prompt-centric | Often one record per prompt and frequently **no model response**; counted and reported (`without_response`), and such chats are not compared for duplicates. Use the scraper for full transcripts, and `reconcile` to cross-check. |
+| Takeout in other languages | Partly supported | Records are recognized when *Gemini* is part of the translated product name. The label in front of each prompt ("Prompted") is removed in English and German only; in other languages it stays in the text. |
+| Long conversations (scraper) | Check yours | The script reads the messages the page has loaded and does not scroll up inside a chat. Other Gemini exporters report that the page loads the older messages of a long chat only then, so compare the first message of your longest chats with the export. |
 | Images / Canvas / Gems | Not captured | Image-only replies are flagged (empty model text); generated images, Canvas docs, and Gems are out of scope. |
 | Already-corrupted dumps | Not recoverable from themselves | Once a body was overwritten by a stub it is gone; `reconcile` lists which of those ids Takeout still has. |
 | Re-importing into Gemini | Not possible | There is no write API; this is export/backup only (no "restore"). |
@@ -385,9 +417,9 @@ gemini-chat-exporter/
 │   ├── reconcile.py              # Diff scraper export vs Takeout
 │   ├── cli.py                    # Argparse CLI behind gemini-export (UTF-8-safe console)
 │   └── menu.py                   # Interactive menu
-├── tests/                        # 40 offline pytest cases (synthetic fixtures only)
+├── tests/                        # Offline pytest suite (synthetic fixtures only)
 ├── .github/
-│   ├── workflows/ci.yml          # ruff + pytest (3.10-3.13) + node --check userscript
+│   ├── workflows/ci.yml          # ruff + pytest (3.10-3.15, Windows), node --check, package build
 │   ├── workflows/publish.yml     # Publishes to PyPI when a GitHub Release is published
 │   └── dependabot.yml            # Monthly dependency update PRs
 ├── CHANGELOG.md                  # Version history
@@ -411,6 +443,9 @@ DUP_RATIO_FAIL=0.02
 MIN_RUN=5
 ```
 
+A number that cannot be read (`0,02` with a comma, `7.0` for `MIN_RUN`) is an error, not
+silently the default; leave the value empty or the line out to get the default.
+
 …or download the template (from a clone: `cp .env.example .env`):
 
 ```bash
@@ -422,9 +457,9 @@ curl -o .env https://raw.githubusercontent.com/davidmalko87/gemini-chat-exporter
 | `OUTPUT_ROOT` | `--out DIR` | `./out` | Where converted output is written (`--out` also moves the report files) |
 | `DUP_RATIO_FAIL` | `--dup-ratio F` | `0.02` | Fail if more than this fraction (0..1) of conversations share a body |
 | `MIN_RUN` | — | `5` | Min consecutive same-body run length to flag |
-| — | `--json-only` | off | Write only the per-conversation JSON (skip Markdown) |
+| — | `--json-only` | off | Write only the per-conversation JSON (skip Markdown; not together with `--md-only`) |
 | — | `--md-only` | off | Write only the Markdown transcripts (skip JSON) |
-| — | `--dry-run` | off | For `--convert` / `--import-takeout`: verify and count, but write no files (`--verify` / `--reconcile` still write their report) |
+| — | `--dry-run` | off | Do everything except writing files (no conversations, no manifest, no report); the exit code is the real one |
 
 `WRITE_JSON` / `WRITE_MARKDOWN` from older `.env` files no longer change the output
 (and setting both to `false` is rejected as invalid); remove them and use

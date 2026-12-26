@@ -4,6 +4,84 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-26
+
+An audit release: the tool now says so when an export is incomplete, instead of passing it.
+If you run it from cron or Jenkins, read **Changed** first.
+
+### Changed
+
+- **A chat the userscript marked `failed` now fails the verification.** It used to be
+  only a "no model text" warning. Chats saved while the page was still changing
+  (`needs-review`) get a warning of their own.
+- **`--convert` and `--import-takeout` exit with 1** when the verification fails or the
+  export is empty. The files are still written, with `complete: false`.
+- **Wrong usage exits with 2** instead of reporting success: an empty path
+  (`--verify "$EXPORT"` with `EXPORT` unset, also for `--out`), options without an action,
+  `--json-only` together with `--md-only`, `--dup-ratio` outside 0..1.
+- A number in `.env` that cannot be read (`DUP_RATIO_FAIL=0,05`, `MIN_RUN=7.0`) is an error;
+  it used to be replaced by the default without a word.
+- `--dry-run` really writes nothing: `--verify` and `--reconcile` skip their report too.
+- An unreadable or unknown input file gives one clear line instead of a Python traceback.
+- Takeout chats are numbered from the oldest to the newest. Import into an empty folder:
+  the file names differ from those of an earlier import.
+- Converting into a folder that holds files of an earlier export prints a warning.
+  Nothing is deleted.
+- Userscript: the save dialog opens right after the click. A run that skips saved chats
+  suggests a file name with date and time, so it does not replace your first capture. After
+  a download the script asks whether the file arrived. The first run after the update asks
+  once about the chats that an older version remembered as saved.
+
+### Fixed
+
+- **Userscript: an interrupted run no longer loses chats.** Chats were remembered as saved
+  before the file was on disk, so the next run skipped them. Now they count as saved only
+  once the file is there, and an error halfway still delivers what was captured. If a run
+  of v0.1.3 or older was interrupted, answer Cancel when the script asks about its chats.
+- **Userscript and console snippet:** the first chat of a run could be saved with the text
+  of the chat that was on screen before. A slow chat list was cut off after about 4 seconds
+  and a very long one (thousands of chats) after 400 steps, so later chats were missing
+  without a word. Neighbouring chats that start with the same message were marked `failed`;
+  they are now saved with the flag `needs-review`, which takes 20 seconds each.
+- Userscript: with a long chat list the save dialog never appeared and everything was kept
+  in memory until the end. The final message counted chats of earlier runs as saved; it now
+  counts this run only and names the number of chats in the list. The retry after a
+  duplicate page now saves what it read (a latent bug, no known wrong export).
+- Console snippet: after the sidebar had collapsed and reopened, chats further down the
+  list were marked `failed`; in a very long list the userscript did so as well.
+- **Takeout: replies stored as HTML (`safeHtmlItem`) are imported**, as are exports in other
+  languages (`Gemini-Apps`), exports that list the newest activity first and the chat link
+  in `details`. These shapes come from public descriptions, not from a file we could test.
+- Takeout: chats that consist of the same short prompt ("continue") are no longer reported
+  as corruption. Text that starts with "You said" or "Gemini said" is kept (also in the
+  userscript). Any other JSON file is an error, not an empty chat, and a `.zip` or folder
+  with several candidates lists them instead of taking the first. Chats whose id is not
+  hexadecimal are no longer merged.
+- **The checksums in `manifest.json` match the files on Windows.** All output files now have
+  LF line endings there as well.
+- **Code in chats keeps its indentation.** Every line used to be reduced to at most one
+  leading space. Importing a Takeout or old `.txt` file again brings it back; chats captured
+  with the userscript have to be captured again (answer Cancel when it asks about the chats
+  of the older version).
+- One unusual character no longer makes a whole export unreadable: a Unicode line separator,
+  half an emoji, or a byte order mark at the start of the file (Windows PowerShell).
+- `--verify` and `--convert` reject a JSON file that is not a chat export, also a Takeout
+  file. It used to pass as one or more empty chats.
+- A conversion that breaks off (disk full) no longer leaves the `manifest.json` of an earlier
+  export, possibly with `complete: true`, beside the new files.
+- An empty `OUTPUT_ROOT=` in `.env` means `./out`; it used to mean the current folder.
+- Old `.txt` exports: a damaged chat header (for example a file cut off there) or text
+  that is not UTF-8 fails the verification.
+- `--reconcile` lists chats marked `failed`, not only duplicated ones.
+- A chat id with characters like `/` or `:` can no longer write outside the output folder.
+- The interactive menu shows and writes the same as the command line, and an unreadable file
+  leads back to the menu instead of ending it.
+
+### Added
+
+- `pip install -e ".[dev]"` for development (`[test]` still works). CI also runs on Windows
+  and on Python 3.14 and 3.15.
+
 ## [0.1.3] - 2026-06-27
 
 ### Fixed
@@ -82,6 +160,7 @@ overwrote ~280 of 473 conversations with a single duplicated stub and reported
   flags the exact corruption that broke the previous run; ruff lint; CI matrix on
   Python 3.10-3.13 plus a `node --check` of the userscript.
 
+[0.1.4]: https://github.com/davidmalko87/gemini-chat-exporter/releases/tag/v0.1.4
 [0.1.3]: https://github.com/davidmalko87/gemini-chat-exporter/releases/tag/v0.1.3
 [0.1.2]: https://github.com/davidmalko87/gemini-chat-exporter/releases/tag/v0.1.2
 [0.1.1]: https://github.com/davidmalko87/gemini-chat-exporter/releases/tag/v0.1.1

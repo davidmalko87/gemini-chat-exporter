@@ -7,11 +7,18 @@ Gemini_Conversations_Export.txt
 *_Export.txt
 *_export.txt
 *.ndjson
+*.crswap
+gemini_chats*.json
+MyActivity*.json
+*.csv
 out/
+out-*/
+out_*/
 backups/
 exports/
 takeout/
 Takeout/
+takeout-*/
 *.zip
 
 # Credentials / config — NEVER commit

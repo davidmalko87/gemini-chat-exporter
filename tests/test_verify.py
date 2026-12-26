@@ -88,3 +88,66 @@ def test_small_duplicate_under_threshold_warns_not_fails():
     assert r.duplicated_conversation_count == 2
     assert r.passed is True
     assert any("duplicated body" in w for w in r.warnings)
+
+
+def _chat(cid, prompt, reply, source="scraper", flags=()):
+    turns = [Turn(ROLE_USER, prompt)]
+    if reply is not None:
+        turns.append(Turn(ROLE_MODEL, reply))
+    return Conversation(cid, prompt, turns, source=source, flags=list(flags))
+
+
+def _failed(cid, reason="timeout-unverified"):
+    # Exactly what the userscript writes for a chat it could not capture.
+    return Conversation(cid, "lost", [], source="scraper", flags=["failed", reason])
+
+
+def test_chats_marked_failed_fail_the_export():
+    convs = [_chat("g1", "q1", "a1"), _chat("g2", "q2", "a2"), _failed("f1"), _failed("f2")]
+    r = verify_conversations(convs)
+    assert r.passed is False
+    assert r.failed_count == 2
+    assert any("marked failed" in f and "f1, f2" in f for f in r.failures)
+    # They are not described as image-only replies on top of that.
+    assert not any("no model text" in w for w in r.warnings)
+
+
+def test_needs_review_is_its_own_warning():
+    convs = [_chat("g1", "q1", "a1"), _chat("slow", "q2", "a2", flags=["needs-review"])]
+    r = verify_conversations(convs)
+    assert r.passed is True
+    assert r.needs_review_count == 1
+    assert any("needs-review" in w and "slow" in w for w in r.warnings)
+
+
+def test_prompt_only_takeout_chats_are_not_corruption():
+    # Different chats that start with the same short prompt, and Takeout has no reply.
+    prompts = ["Explain DNS", "continue", "thanks", "continue", "ok"] + ["continue"] * 5
+    convs = [
+        _chat(f"id{i}", prompt, None, source="takeout", flags=["no-response"])
+        for i, prompt in enumerate(prompts)
+    ]
+    r = verify_conversations(convs)
+    assert r.passed is True, r.failures
+    assert r.prompt_only_count == 10
+    assert r.duplicated_conversation_count == 0
+    assert r.contiguous_corruption is None
+    assert any("only your prompts" in w for w in r.warnings)
+    assert not any("no model text" in w for w in r.warnings)
+
+
+def test_takeout_chats_with_replies_are_still_compared():
+    convs = [_chat(f"id{i}", "same", "same reply", source="takeout") for i in range(5)]
+    r = verify_conversations(convs)
+    assert r.passed is False
+    assert r.duplicated_conversation_count == 5
+
+
+def test_damaged_legacy_file_fails(fixtures_dir):
+    convs = parse_legacy_txt(fixtures_dir / "clean_sample.txt")
+    convs[1].flags.append("undecodable-text")
+    convs[2].flags.append("broken-header")
+    r = verify_conversations(convs)
+    assert r.passed is False
+    assert any("UTF-8" in f and convs[1].id in f for f in r.failures)
+    assert any("header" in f and convs[2].id in f for f in r.failures)
