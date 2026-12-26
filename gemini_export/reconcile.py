@@ -5,12 +5,13 @@
 
 Two independent sources let each cover the other's weakness:
 
-* the **scraper** can silently duplicate a stale body (the incident);
+* the **scraper** can silently duplicate a stale body (the incident) or mark a chat
+  ``failed`` because it never rendered;
 * **Takeout** is authoritative but prompt-centric / lower-fidelity.
 
-`reconcile` finds scraper conversations whose body is a duplicated stub and, when
-Takeout has the same conversation id with real, distinct content, marks it
-**recoverable from Takeout** — the path back for the conversations the last run
+`reconcile` finds scraper conversations whose body is a duplicated stub or was never
+captured and, when Takeout has the same conversation id with real, distinct content,
+marks it **recoverable from Takeout** — the path back for the conversations the last run
 overwrote. It reports, it does not mutate; merging is an explicit follow-up.
 """
 
@@ -41,7 +42,8 @@ def reconcile(
     recoverable: list[dict] = []
     corrupt_unrecoverable: list[dict] = []
     for c in scraper_convs:
-        if not c.body_text().strip() or c.body_hash() not in dup_hashes:
+        duplicated = bool(c.body_text().strip()) and c.body_hash() in dup_hashes
+        if not duplicated and "failed" not in c.flags:
             continue  # this conversation looks fine
         t = takeout_by_id.get(c.id)
         if t and t.body_text().strip() and t.body_hash() != c.body_hash():
@@ -70,7 +72,7 @@ def format_reconcile(report: dict) -> str:
         "=" * 60,
         f"  Scraper conversations : {report['scraper_total']}",
         f"  Takeout conversations : {report['takeout_total']}",
-        f"  Corrupt in scraper    : {report['corrupt_in_scraper']}",
+        f"  Corrupt or failed     : {report['corrupt_in_scraper']}",
         f"  Recoverable (Takeout) : {len(report['recoverable_from_takeout'])}",
         f"  Corrupt, no Takeout   : {len(report['corrupt_not_in_takeout'])}",
         f"  Only in Takeout       : {len(report['only_in_takeout'])}",

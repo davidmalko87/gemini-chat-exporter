@@ -25,10 +25,12 @@ from dataclasses import dataclass, field
 ROLE_USER = "user"
 ROLE_MODEL = "model"
 
-_WS_RUN = re.compile(r"[ \t]+")
+# Not at the start of a line: there it is the indentation of code.
+_WS_RUN = re.compile(r"(?<=\S)[ \t]+")
 _NL_RUN = re.compile(r"\n{3,}")
-# Screen-reader / a11y labels Gemini injects that are not real content.
-_SR_LABELS = re.compile(r"^(you said|gemini said)\b[:\s]*", re.IGNORECASE)
+# Screen-reader / a11y labels Gemini injects that are not real content. They stand on a
+# line of their own or end in a colon; "You said it yourself" is somebody's sentence.
+_SR_LABELS = re.compile(r"^(you said|gemini said)\s*(?:[:\n]\s*|$)", re.IGNORECASE)
 
 # No-break spaces Gemini's DOM sometimes emits, normalized to plain spaces.
 # Built from code points so the source file stays pure ASCII.
@@ -36,12 +38,13 @@ _NBSP = chr(0xA0)  # U+00A0 no-break space
 _NARROW_NBSP = chr(0x202F)  # U+202F narrow no-break space
 
 
-def clean_text(text: str) -> str:
+def clean_text(text: str, *, strip_labels: bool = True) -> str:
     """Normalize scraped text without altering meaningful content.
 
-    - Strips leading "You said" / "Gemini said" screen-reader labels.
+    - Strips leading "You said" / "Gemini said" screen-reader labels (they exist only on
+      the page: pass ``strip_labels=False`` for text from any other source).
     - Replaces no-break spaces (U+00A0 / U+202F) with normal spaces.
-    - Collapses runs of spaces/tabs and 3+ newlines.
+    - Collapses runs of spaces/tabs inside a line (indentation stays) and 3+ newlines.
     - Trims trailing whitespace on each line and the ends.
 
     Pure and deterministic so it can be unit-tested offline.
@@ -50,12 +53,19 @@ def clean_text(text: str) -> str:
         return ""
     text = text.replace(_NBSP, " ").replace(_NARROW_NBSP, " ")
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = _SR_LABELS.sub("", text.lstrip())
+    text = text.lstrip()
+    if strip_labels:
+        text = _SR_LABELS.sub("", text)
     # Trim trailing spaces per line, collapse inner space runs.
     lines = [_WS_RUN.sub(" ", ln).rstrip() for ln in text.split("\n")]
     text = "\n".join(lines)
     text = _NL_RUN.sub("\n\n", text)
     return text.strip()
+
+
+def _to_text(value: object) -> str:
+    """A JSON null means "no text", not the word "None"."""
+    return "" if value is None else str(value)
 
 
 @dataclass
@@ -93,7 +103,8 @@ class Conversation:
 
     def body_hash(self) -> str:
         """SHA-256 of the canonical body (full hex digest)."""
-        return hashlib.sha256(self.body_text().encode("utf-8")).hexdigest()
+        # errors="replace": half an emoji (a lone surrogate) has no UTF-8 form.
+        return hashlib.sha256(self.body_text().encode("utf-8", errors="replace")).hexdigest()
 
     def first_user_prompt(self) -> str:
         """First user turn text — used by the scraper's content-identity check."""
@@ -123,16 +134,32 @@ class Conversation:
 
     @classmethod
     def from_dict(cls, d: dict) -> Conversation:
-        """Inverse of :meth:`to_dict`; tolerant of missing optional fields."""
+        """Inverse of :meth:`to_dict`; tolerant of missing optional fields.
+
+        Raises:
+            ValueError: if ``d`` is JSON of some other shape. Reading it as an empty
+                conversation would let any JSON file pass the verification.
+        """
+        # Every version of the scrapers and of to_dict() writes "turns", even an empty list.
+        if not isinstance(d, dict) or "turns" not in d:
+            raise ValueError(
+                "this is not a conversation (no turns). A Takeout file needs --import-takeout"
+            )
+        raw_turns = d.get("turns") or []
+        if not isinstance(raw_turns, list) or not all(isinstance(t, dict) for t in raw_turns):
+            raise ValueError("the turns of a conversation are not a list of objects")
+        flags = d.get("flags") or []
+        if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
+            raise ValueError("the flags of a conversation are not a list of words")
         turns = [
-            Turn(role=str(t.get("role", "")), text=str(t.get("text", "")))
-            for t in (d.get("turns") or [])
+            Turn(role=_to_text(t.get("role")), text=_to_text(t.get("text")))
+            for t in raw_turns
         ]
         return cls(
-            id=str(d.get("id", "")),
-            title=str(d.get("title", "")),
+            id=_to_text(d.get("id")),
+            title=_to_text(d.get("title")),
             turns=turns,
             created=d.get("created"),
-            source=str(d.get("source", "")),
-            flags=list(d.get("flags") or []),
+            source=_to_text(d.get("source")),
+            flags=list(flags),
         )

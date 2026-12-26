@@ -15,7 +15,7 @@ closing the tab loses the run.
 1. Install **[Tampermonkey](https://www.tampermonkey.net/)** (Chrome, Edge, Firefox, Safari).
 2. Open this raw file and click **Install** in the dialog:
    [`gemini-chat-exporter.user.js`](https://raw.githubusercontent.com/davidmalko87/gemini-chat-exporter/master/userscript/gemini-chat-exporter.user.js)
-3. Confirm the header says **`@version 0.1.3`** or newer.
+3. Confirm the header says **`@version 0.1.4`** or newer.
 
 ## Option B: Console snippet (no extension)
 
@@ -27,10 +27,10 @@ closing the tab loses the run.
 
 1. On <https://gemini.google.com/>, click **"GCE: Export all"** (bottom-right; with
    the console snippet it starts immediately).
-2. It shows `loading list... N`, may ask where to save `gemini_chats.ndjson`
-   (Tampermonkey only — otherwise the file downloads at the end), then shows
-   `X/542` as it works. Keep the tab open and in front until it finishes; a big
-   history takes ~30–45 min.
+2. With Tampermonkey in Chrome or Edge it asks first where to save
+   `gemini_chats.ndjson` (otherwise the file downloads at the end). It then shows
+   `loading list... N` and `X/542` as it works. Keep the tab open and in front until it
+   finishes; a big history takes ~30–45 min.
 3. Verify it with the Python toolkit (`pip install gemini-chat-exporter`):
    ```bash
    gemini-export --verify gemini_chats.ndjson
@@ -40,12 +40,20 @@ closing the tab loses the run.
 ## What it does for you
 
 - Opens the sidebar (and re-opens it if it collapses mid-run) so the chat list is loaded.
-- Loads the **full** lazy-paginated list, not just the first page.
-- **Resume** (Tampermonkey): skips chats already saved (stored in `localStorage`). A
-  re-run's file holds only the newly captured chats, so don't save it over the first
-  one — see the main [Troubleshooting](../README.md#troubleshooting) table.
-- **Refuses stale/duplicate pages it detects** — those are marked `failed` (the
-  Tampermonkey script retries them on the next run).
+- Loads the **full** lazy-paginated list, not just the first page, and names the number of
+  chats it found in the final message.
+- **Resume** (Tampermonkey): skips chats already saved (stored in `localStorage`). A chat
+  counts as saved only once its file is on disk; an interrupted run saves nothing. After
+  a download the script cannot see the result, so it asks you whether the file arrived.
+  v0.1.3 and older remembered chats too early, so the first run after the update asks
+  whether to skip those or to export everything again.
+  A re-run's file holds only the newly captured chats and gets a name with date and time,
+  so don't save it over the first one — see the main
+  [Troubleshooting](../README.md#troubleshooting) table.
+- **Refuses stale/duplicate pages it detects** — those are marked `failed`, which makes
+  `gemini-export --verify` fail (the Tampermonkey script retries them on the next run).
+- Flags a chat `needs-review` when the page was still changing, or when the chat starts with
+  the same message as the one before it. Compare such a chat with the original.
 
 ## Output format
 

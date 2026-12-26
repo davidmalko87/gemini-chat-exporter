@@ -10,7 +10,7 @@
  *
  * This is the compact sibling of gemini-chat-exporter.user.js and keeps the same
  * safety guarantees: it validates CONTENT IDENTITY before scraping (URL id +
- * first prompt must match the target and differ from the previous conversation)
+ * first prompt must match the target and differ from what was on screen before)
  * and refuses to save a body identical to the previous one. It therefore cannot
  * reproduce the stale-stub corruption that silently broke the earlier exporter.
  *
@@ -30,6 +30,7 @@
   };
   const POLL = 600;
   const TIMEOUT = 20000;
+  const LIST_QUIET = 17; // the chat list is complete after 17 looks (10 s) without news
   const NBSP = new RegExp("[" + String.fromCharCode(0xa0, 0x202f) + "]", "g");
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -42,9 +43,9 @@
       : t
           .replace(NBSP, " ")
           .replace(/\r\n?/g, "\n")
-          .replace(/^\s*(you said|gemini said)\b[:\s]*/i, "")
+          .replace(/^\s*(you said|gemini said)\s*(?:[:\n]\s*|$)/i, "")
           .split("\n")
-          .map((l) => l.replace(/[ \t]+/g, " ").replace(/\s+$/, ""))
+          .map((l) => l.replace(/(\S)[ \t]+/g, "$1 ").replace(/\s+$/, ""))
           .join("\n")
           .replace(/\n{3,}/g, "\n\n")
           .trim();
@@ -68,7 +69,10 @@
     return { turns, n: cs.length };
   }
   const firstPrompt = (turns) =>
-    (turns.find((x) => x.role === "user" && x.text.trim()) || {}).text || "";
+    ((turns.find((x) => x.role === "user" && x.text.trim()) || {}).text || "").trim();
+  // Can these be two readings of one chat, the earlier one not fully loaded?
+  const maybeSameChat = (a, b) =>
+    a.every((t, i) => !b[i] || t.text.startsWith(b[i].text) || b[i].text.startsWith(t.text));
 
   async function sha(t) {
     const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t));
@@ -77,7 +81,8 @@
       .join("");
   }
 
-  async function waitRender(id, prevPrompt) {
+  // stale: turns of other chats that a lagging page may still be showing.
+  async function waitRender(id, stale) {
     const end = Date.now() + TIMEOUT;
     let lastSig = "";
     let stable = 0;
@@ -86,8 +91,8 @@
       if (pathId() !== id) continue;
       const s = scrape();
       if (!s.n) continue;
-      const fp = (firstPrompt(s.turns) || "").trim();
-      if (!fp || (prevPrompt && fp === prevPrompt)) continue;
+      const fp = firstPrompt(s.turns);
+      if (!fp || stale.some((x) => firstPrompt(x) === fp)) continue;
       // Container count + text length must both be stable (never scrape mid-transition).
       const sig = s.n + ":" + s.turns.reduce((a, t) => a + t.text.length, 0);
       if (sig === lastSig) {
@@ -97,16 +102,19 @@
         lastSig = sig;
       }
     }
+    // Out of time. Several chats can start with "hi": then the rest of the text decides.
     if (pathId() === id) {
-      const fp = (firstPrompt(scrape().turns) || "").trim();
-      if (fp && (!prevPrompt || fp !== prevPrompt)) return { ok: true, stable: false };
+      const { turns } = scrape();
+      const fp = firstPrompt(turns);
+      if (fp && !stale.some((x) => firstPrompt(x) === fp && maybeSameChat(x, turns)))
+        return { ok: true, stable: false };
     }
     return { ok: false, stable: false };
   }
 
   // --- load + harvest the FULL list ---
   // Collapsed sidebar = 0 links; the list is also LAZY-PAGINATED, so we jump to
-  // the bottom repeatedly and accumulate ids until no new ones appear.
+  // the bottom repeatedly and accumulate ids until it has stopped growing.
   const linkCount = () => document.querySelectorAll(SEL.link).length;
   if (linkCount() === 0) {
     const openBtn = document.querySelector('button[aria-label="Open sidebar"]');
@@ -123,13 +131,18 @@
   absorb();
   const scroller = document.querySelector("infinite-scroller");
   if (scroller) {
-    let stable = 0, lastSize = -1;
-    for (let i = 0; i < 400 && stable < 5; i++) {
+    let lastSize = 0, lastHeight = 0, quiet = 0;
+    while (quiet < LIST_QUIET) {
       scroller.scrollTop = scroller.scrollHeight;
       await sleep(600);
       absorb();
       console.log(`[GCE] loading list... ${seen.size}`);
-      if (seen.size === lastSize) stable++; else { stable = 0; lastSize = seen.size; }
+      quiet++;
+      if (seen.size > lastSize || scroller.scrollHeight > lastHeight) {
+        lastSize = seen.size;
+        lastHeight = Math.max(lastHeight, scroller.scrollHeight);
+        quiet = 0;
+      }
     }
     scroller.scrollTop = 0; await sleep(400); absorb();
   }
@@ -144,7 +157,7 @@
   console.log(`[GCE] ${list.length} conversations found.`);
 
   const out = [];
-  let prevPrompt = "";
+  let prevTurns = [];
   let prevHash = "";
   let failed = 0;
   for (let i = 0; i < list.length; i++) {
@@ -156,21 +169,29 @@
       if (o) { o.click(); await sleep(1200); }
     }
     let anchor = document.querySelector(`a[href="/app/${c.id}"]`);
+    // Looked up again: a sidebar that collapsed and reopened may be a new element.
+    const scroller = document.querySelector("infinite-scroller");
     if (!anchor && scroller) {
       scroller.scrollTop = 0; await sleep(150);
-      for (let k = 0; k < 300 && !anchor; k++) {
-        const prev = scroller.scrollTop;
+      let deepest = 0, atBottom = 0;
+      while (!anchor && atBottom < 28) {
         scroller.scrollTop = Math.min(scroller.scrollTop + scroller.clientHeight * 0.8, scroller.scrollHeight);
         await sleep(180);
         anchor = document.querySelector(`a[href="/app/${c.id}"]`);
-        if (scroller.scrollTop === prev) break;
+        // At the bottom: give a lazy page about 5 s to arrive (none will if there is no list).
+        atBottom = scroller.scrollTop > deepest ? 0 : atBottom + 1;
+        deepest = Math.max(deepest, scroller.scrollTop);
+        if (atBottom && linkCount() === 0) break;
       }
     }
     let v;
     if (anchor) {
+      // A lagging page keeps showing this under the next URL (nothing to rule out if the
+      // chat we want is already open).
+      const onScreen = pathId() === c.id ? [] : scrape().turns;
       anchor.click();
       await sleep(400);
-      v = await waitRender(c.id, prevPrompt);
+      v = await waitRender(c.id, [prevTurns, onScreen]);
     } else {
       v = { ok: false, stable: false };
     }
@@ -198,7 +219,7 @@
         flags: v.stable ? [] : ["needs-review"],
       })
     );
-    prevPrompt = (firstPrompt(s.turns) || "").trim() || prevPrompt;
+    if (firstPrompt(s.turns)) prevTurns = s.turns;
     prevHash = h;
     console.log(`[GCE] ${i + 1}/${list.length} ${c.id}`);
   }

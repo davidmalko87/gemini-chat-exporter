@@ -46,3 +46,27 @@ def test_load_config_raises_on_invalid_env(tmp_path, monkeypatch):
     monkeypatch.delenv("DUP_RATIO_FAIL", raising=False)
     with pytest.raises(ValueError):
         load_config(str(env))
+
+
+@pytest.mark.parametrize(
+    "line", ["DUP_RATIO_FAIL=0,05", "DUP_RATIO_FAIL=5%", "MIN_RUN=7.0", "MIN_RUN=ten"]
+)
+def test_unreadable_numbers_are_an_error_not_the_default(tmp_path, line):
+    env = tmp_path / "settings.env"
+    env.write_text(line + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=line.split("=")[0]):
+        load_config(str(env))
+
+
+def test_blank_values_mean_the_default(tmp_path):
+    env = tmp_path / "settings.env"
+    env.write_text("DUP_RATIO_FAIL=\nMIN_RUN=\nOUTPUT_ROOT=\n", encoding="utf-8")
+    cfg = load_config(str(env))
+    assert (cfg.dup_ratio_fail, cfg.min_run, cfg.output_root) == (0.02, 5, "./out")
+
+
+def test_env_file_in_another_encoding_is_named(tmp_path):
+    env = tmp_path / "settings.env"
+    env.write_text("MIN_RUN=7\n", encoding="utf-16")  # what ">" writes in PowerShell 5.1
+    with pytest.raises(ValueError, match="settings.env is not UTF-8"):
+        load_config(str(env))

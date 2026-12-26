@@ -15,7 +15,8 @@ never claim an export is sound while it is actually corrupt.
 
 Output filenames are ASCII-safe (titles are slugified; non-Latin titles fall
 back to the conversation id) so they are portable across Windows/macOS/Linux.
-File *contents* are UTF-8 and preserve the original text verbatim.
+File *contents* are UTF-8 with LF line endings on every platform and preserve the
+original text verbatim.
 """
 
 from __future__ import annotations
@@ -29,6 +30,9 @@ from . import __version__
 from .models import ROLE_USER, Conversation
 
 _SLUG_STRIP = re.compile(r"[^A-Za-z0-9]+")
+_ID_STRIP = re.compile(r"[^A-Za-z0-9_-]+")
+# The names convert() gives its per-conversation files: NNNN_<slug>.json / .md
+_OUTPUT_NAME = re.compile(r"\d{4,}_.+\.(json|md)")
 
 
 def _slug(title: str, fallback: str) -> str:
@@ -36,8 +40,22 @@ def _slug(title: str, fallback: str) -> str:
     return s[:40] or fallback
 
 
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def _id_slug(conv_id: str) -> str:
+    """The id as a file name part: "/", ".." or ":" must not lead out of the folder."""
+    return _ID_STRIP.sub("-", conv_id).strip("-")[:80]
+
+
+def write_file(path: Path, text: str, dry_run: bool = False) -> str:
+    """Write text as UTF-8 and return the SHA-256 of the exact bytes in the file.
+
+    Bytes, not text mode: Windows would turn every LF into CRLF, and the checksum in
+    the manifest would match no file. Half an emoji (a lone surrogate) has no UTF-8
+    form and becomes "?" instead of stopping the whole conversion.
+    """
+    data = text.encode("utf-8", errors="replace")
+    if not dry_run:
+        path.write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
 
 
 def conversation_to_markdown(conv: Conversation) -> str:
@@ -89,11 +107,14 @@ def convert(
     out = Path(out_dir)
     if not dry_run:
         out.mkdir(parents=True, exist_ok=True)
+        # The new manifest is written last. If this run breaks off (disk full), the one of an
+        # earlier export, possibly with complete=true, must not vouch for the new files.
+        (out / "manifest.json").unlink(missing_ok=True)
 
     entries: list[dict] = []
     seen_names: set[str] = set()
     for idx, conv in enumerate(convs, start=1):
-        base = f"{idx:04d}_{_slug(conv.title, conv.id or f'chat-{idx}')}"
+        base = f"{idx:04d}_{_slug(conv.title, _id_slug(conv.id) or f'chat-{idx}')}"
         # Guarantee unique base names even when slugs collide.
         candidate, n = base, 1
         while candidate in seen_names:
@@ -113,16 +134,12 @@ def convert(
             json_name = f"{candidate}.json"
             json_text = json.dumps(conv.to_dict(), ensure_ascii=False, indent=2)
             entry["json_file"] = json_name
-            entry["json_sha256"] = _sha256_text(json_text)
-            if not dry_run:
-                (out / json_name).write_text(json_text, encoding="utf-8")
+            entry["json_sha256"] = write_file(out / json_name, json_text, dry_run)
         if write_markdown:
             md_name = f"{candidate}.md"
             md_text = conversation_to_markdown(conv)
             entry["md_file"] = md_name
-            entry["md_sha256"] = _sha256_text(md_text)
-            if not dry_run:
-                (out / md_name).write_text(md_text, encoding="utf-8")
+            entry["md_sha256"] = write_file(out / md_name, md_text, dry_run)
         entries.append(entry)
 
     manifest = {
@@ -132,8 +149,19 @@ def convert(
         "verification": verification,
         "conversations": entries,
     }
-    if not dry_run:
-        (out / "manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+    write_file(
+        out / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2), dry_run
+    )
     return manifest
+
+
+def find_strays(out_dir: str | Path, manifest: dict) -> list[str]:
+    """Names of converted files in ``out_dir`` that this manifest does not list.
+
+    They come from an earlier export into the same folder. Files that do not look like
+    our own output are none of our business and are not reported.
+    """
+    out = Path(out_dir)
+    listed = {e.get(k) for e in manifest["conversations"] for k in ("json_file", "md_file")}
+    found = {p.name for p in out.iterdir()} if out.is_dir() else set()
+    return sorted(n for n in found - listed if _OUTPUT_NAME.fullmatch(n))

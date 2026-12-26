@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Chat Exporter
 // @namespace    https://github.com/davidmalko87/gemini-chat-exporter
-// @version      0.1.3
+// @version      0.1.4
 // @description  Export all your Google Gemini conversations to NDJSON, with content-identity validation so it can never silently save a stale/duplicate page.
 // @author       David Malko
 // @match        https://gemini.google.com/*
@@ -24,13 +24,18 @@
  * The fixes baked in here:
  *   1. CONTENT-IDENTITY VALIDATION: after navigating, we do not scrape until the
  *      URL id matches the target AND the first user prompt is non-empty AND it
- *      differs from the previously scraped conversation.
+ *      differs from what was on screen before (and from the last saved conversation).
+ *      Chats that start with the same prompt are told apart by the rest of their text,
+ *      only after the full waiting time and with the flag needs-review.
  *   2. POST-SCRAPE DUPLICATE GUARD: we hash each body; if it equals the previous
  *      conversation's body we retry once, then mark the conversation FAILED
  *      rather than saving the stale stub.
- *   3. STREAMING WRITES: each conversation is written to disk immediately (File
- *      System Access API) instead of accumulating one giant in-memory string.
- *   4. RESUME: already-saved ids are remembered in localStorage and skipped.
+ *   3. STREAMING WRITES: each conversation goes straight to a temporary file (File
+ *      System Access API) instead of accumulating one giant in-memory string. The
+ *      browser puts it in place when the run ends; an interrupted run leaves no data.
+ *   4. RESUME: saved ids are remembered in localStorage and skipped. A chat counts as
+ *      saved only once the file that holds it is on disk, not when it was scraped. The
+ *      ids that 0.1.3 and older remembered too early are used only if the user agrees.
  *   5. FAIL LOUDLY: zero links or zero conversation containers throws a clear
  *      error instead of producing empty/garbage output.
  *
@@ -65,9 +70,11 @@
     pollIntervalMs: 600, // gap between stability reads
     perConversationTimeoutMs: 20000, // hard cap before we give up / fallback
     settleAfterNavMs: 400, // small grace after navigation starts
+    listQuietRounds: 17, // the chat list is complete after 17 looks (10 s) without news
     // --- Safety ---
     dupRatioWarn: 0.05, // warn in console if duplicate bodies exceed this
     storageKey: "gce_saved_ids_v1",
+    storageCheckedKey: "gce_saved_ids_checked", // set when 0.1.4 or newer wrote those ids
   };
 
   // No-break spaces Gemini emits (U+00A0, U+202F), built from char codes so
@@ -95,15 +102,17 @@
       .join("");
   }
 
-  // Mirror of the Python clean_text(): strip a11y labels, normalize spaces.
+  // Mirror of the Python clean_text(): strip a11y labels, normalize spaces. A label has
+  // its own line (or a colon); "You said it yourself" is the user's own sentence. Spaces
+  // at the start of a line stay: they are the indentation of code.
   function cleanText(text) {
     if (!text) return "";
     return text
       .replace(NBSP_RE, " ")
       .replace(/\r\n?/g, "\n")
-      .replace(/^\s*(you said|gemini said)\b[:\s]*/i, "")
+      .replace(/^\s*(you said|gemini said)\s*(?:[:\n]\s*|$)/i, "")
       .split("\n")
-      .map((l) => l.replace(/[ \t]+/g, " ").replace(/\s+$/, ""))
+      .map((l) => l.replace(/(\S)[ \t]+/g, "$1 ").replace(/\s+$/, ""))
       .join("\n")
       .replace(/\n{3,}/g, "\n\n")
       .trim();
@@ -150,8 +159,8 @@
   //   * The list is LAZY-PAGINATED: only ~the first few hundred chats load
   //     initially; scrolling to the bottom fetches the next page. A single
   //     snapshot therefore misses the tail. So we repeatedly jump to the bottom
-  //     and ACCUMULATE ids across scroll steps until no new ones appear for
-  //     several consecutive rounds.
+  //     and ACCUMULATE ids across scroll steps until the list has stopped growing
+  //     for CONFIG.listQuietRounds - a slow page must not end the list early.
   async function harvestConversations(button) {
     // 1) Expand the sidebar rail if it is collapsed.
     if (document.querySelectorAll(CONFIG.sidebarLink).length === 0) {
@@ -187,17 +196,22 @@
 
     const scroller = document.querySelector(CONFIG.scroller);
     if (scroller) {
-      let stable = 0;
-      let lastSize = -1;
-      for (let i = 0; i < 400 && stable < 5; i++) {
+      let lastSize = 0;
+      let lastHeight = 0;
+      // Counted in rounds, not by the clock, which jumps when the computer sleeps. And no
+      // limit on the rounds: it would cut off a list of several thousand chats unnoticed.
+      let quiet = 0;
+      while (quiet < CONFIG.listQuietRounds) {
         scroller.scrollTop = scroller.scrollHeight;
         await sleep(600); // give a lazy page time to load before re-reading
         absorb();
         if (button) button.textContent = `GCE: loading list... ${merged.size}`;
-        if (merged.size === lastSize) stable += 1;
-        else {
-          stable = 0;
+        quiet += 1;
+        // The height counts too: a page can take up room before its links are readable.
+        if (merged.size > lastSize || scroller.scrollHeight > lastHeight) {
           lastSize = merged.size;
+          lastHeight = Math.max(lastHeight, scroller.scrollHeight);
+          quiet = 0;
         }
       }
       scroller.scrollTop = 0;
@@ -228,6 +242,14 @@
     return t ? t.text.trim() : "";
   }
 
+  // Can these be two readings of one chat, the earlier one not fully loaded? Then every
+  // message that both have is the same text, or the beginning of it.
+  function maybeSameChat(a, b) {
+    return a.every(
+      (t, i) => !b[i] || t.text.startsWith(b[i].text) || b[i].text.startsWith(t.text)
+    );
+  }
+
   // Re-open the sidebar if it has collapsed (which drops every conversation
   // anchor). This happens mid-run on long exports - e.g. a very large
   // conversation spikes memory and the SPA sheds the list - and without this the
@@ -254,39 +276,52 @@
     if (!scroller) return null;
     scroller.scrollTop = 0;
     await sleep(200);
-    for (let i = 0; i < 300; i++) {
+    let deepest = 0;
+    let atBottom = 0;
+    while (atBottom < 25) {
       a = document.querySelector(sel);
       if (a) return a;
-      const prev = scroller.scrollTop;
       scroller.scrollTop = Math.min(
         scroller.scrollTop + scroller.clientHeight * 0.8,
         scroller.scrollHeight
       );
       await sleep(200);
-      if (scroller.scrollTop === prev) break; // reached the bottom
+      if (scroller.scrollTop > deepest) {
+        deepest = scroller.scrollTop;
+        atBottom = 0;
+        continue;
+      }
+      // At the bottom: give a lazy page that this scroll triggered 5 s to arrive. With no
+      // chat list on screen at all (sidebar collapsed) there is nothing to wait for.
+      atBottom += 1;
+      if (!document.querySelector(CONFIG.sidebarLink)) break;
     }
     return document.querySelector(sel);
   }
 
   // Navigate to a conversation via SPA routing. A direct /app/{id} page load only
   // renders the shell (not the messages), so we MUST click a live sidebar anchor.
-  // Returns true on success, false if no clickable anchor could be found (the
-  // caller then marks the conversation failed instead of scraping a blank shell).
+  // Returns null if no clickable anchor could be found (the caller then marks the
+  // conversation failed instead of scraping a blank shell). Otherwise returns the turns
+  // that were on screen before the click: a lagging page goes on showing them under the
+  // new URL, so waitForRender() must not accept them. Empty if the target was open.
   async function navigateTo(conv) {
     await ensureSidebarOpen();
     let anchor = document.querySelector(`a[href="/app/${conv.id}"]`);
     if (!anchor) anchor = await scrollToFindAnchor(conv.id);
-    if (!anchor) return false;
+    if (!anchor) return null;
+    const onScreen = currentPathId() === conv.id ? [] : scrapeCurrent().turns;
     anchor.click();
     await sleep(CONFIG.settleAfterNavMs);
-    return true;
+    return onScreen;
   }
 
   /*
-   * Wait until it is SAFE to scrape the target conversation. Returns
-   * { ok, reason, stable }. "ok=false" means we must not save this one.
+   * Wait until it is SAFE to scrape the target conversation. `stale` holds the turns of
+   * other conversations the page may still be showing. Returns { ok, reason, stable }.
+   * "ok=false" means we must not save this one.
    */
-  async function waitForRender(targetId, prevFirstPrompt) {
+  async function waitForRender(targetId, stale) {
     const deadline = Date.now() + CONFIG.perConversationTimeoutMs;
     let lastSig = "";
     let stableHits = 0;
@@ -303,10 +338,9 @@
 
       const fp = firstUserPrompt(scraped.turns);
 
-      // (c) The first prompt must exist AND differ from the previous
-      //     conversation. This is the guard that kills the stale-stub bug.
-      if (!fp) continue;
-      if (prevFirstPrompt && fp === prevFirstPrompt) continue;
+      // (c) The first prompt must exist AND differ from what the page showed
+      //     before. This is the guard that kills the stale-stub bug.
+      if (!fp || stale.some((s) => firstUserPrompt(s) === fp)) continue;
 
       // (d) Container COUNT and total text length must both be stable across two
       //     consecutive reads. Including the count means we never scrape while
@@ -325,11 +359,12 @@
       }
     }
 
-    // Timed out. Proceed only if identity is at least correct; flag for review.
+    // Timed out. Proceed only if identity is at least correct; flag for review. Several
+    // chats can start with "hi": refusing them for that alone would fail them on every run.
     if (currentPathId() === targetId) {
-      const scraped = scrapeCurrent();
-      const fp = firstUserPrompt(scraped.turns);
-      if (fp && (!prevFirstPrompt || fp !== prevFirstPrompt)) {
+      const { turns } = scrapeCurrent();
+      const fp = firstUserPrompt(turns);
+      if (fp && !stale.some((s) => firstUserPrompt(s) === fp && maybeSameChat(s, turns))) {
         return { ok: true, reason: "timeout-fallback", stable: false };
       }
     }
@@ -339,12 +374,13 @@
   // ---------------------------------------------------------- output writer
 
   // Streams NDJSON to a single file when the File System Access API exists;
-  // otherwise buffers and downloads once at the end (with a warning).
-  async function makeWriter() {
+  // otherwise buffers and downloads once at the end (with a warning). Either way the
+  // file is complete only after close(); discard() ends the run without a file.
+  async function makeWriter(fileName) {
     if (window.showSaveFilePicker) {
       try {
         const handle = await window.showSaveFilePicker({
-          suggestedName: "gemini_chats.ndjson",
+          suggestedName: fileName,
           types: [
             { description: "NDJSON", accept: { "application/x-ndjson": [".ndjson"] } },
           ],
@@ -354,6 +390,7 @@
           mode: "stream",
           write: (line) => stream.write(line),
           close: () => stream.close(),
+          discard: () => stream.abort(),
         };
       } catch (e) {
         logWarn("File picker cancelled or unavailable, buffering instead:", e);
@@ -371,11 +408,13 @@
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = "gemini_chats.ndjson";
+        a.download = fileName;
         a.click();
-        URL.revokeObjectURL(url);
+        // Not right away: a browser that opens the URL a moment later would find nothing.
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
         return Promise.resolve();
       },
+      discard: () => Promise.resolve(),
     };
   }
 
@@ -391,6 +430,7 @@
   function persistSavedIds(set) {
     try {
       localStorage.setItem(CONFIG.storageKey, JSON.stringify(Array.from(set)));
+      localStorage.setItem(CONFIG.storageCheckedKey, "1");
     } catch (e) {
       logWarn("Could not persist resume state:", e);
     }
@@ -398,7 +438,97 @@
 
   // ------------------------------------------------------------- main loop
 
+  // The record of a chat without content. It makes `gemini-export --verify` fail.
+  function failedLine(conv, reason) {
+    return (
+      JSON.stringify({
+        id: conv.id,
+        title: conv.title,
+        turns: [],
+        source: "scraper",
+        flags: ["failed", reason],
+      }) + "\n"
+    );
+  }
+
   async function runExport(button) {
+    const savedIds = loadSavedIds();
+    // The file comes first: the browser opens a save dialog only within a few seconds of
+    // the click, and loading a long list takes longer. A run that skips saved chats gets
+    // a name of its own, because picking an existing file in that dialog empties it.
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-");
+    const fileName = savedIds.size ? `gemini_chats_${stamp}.ndjson` : "gemini_chats.ndjson";
+    const writer = await makeWriter(fileName);
+    // Up to 0.1.3 a chat was remembered before its file was on disk. After an interrupted run
+    // such chats are in no file, and only the user can know. Not asked before the save dialog,
+    // because answering may take longer than the browser allows that dialog.
+    if (savedIds.size && !localStorage.getItem(CONFIG.storageCheckedKey)) {
+      const skip = confirm(
+        `Version 0.1.3 or older noted ${savedIds.size} chats as saved. It did that even when a ` +
+          "run was interrupted and no file was written.\n\n" +
+          "OK = I have a file with these chats, skip them.\n" +
+          "Cancel = export all chats again."
+      );
+      if (!skip) savedIds.clear();
+    }
+
+    const run = { todo: [], total: 0, written: [], skipped: 0, failed: 0 };
+    let stopped = null;
+    try {
+      await captureAll(button, savedIds, writer, run);
+    } catch (e) {
+      if (run.written.length + run.failed === 0) {
+        await writer.discard().catch(() => {});
+        throw e;
+      }
+      stopped = e; // the file still gets everything that was captured before this
+      logWarn("Stopped early:", e);
+    }
+
+    try {
+      // Only after an early stop: without a record of the chats that were not reached, the
+      // verifier would take the shortened file for a complete one.
+      for (const conv of run.todo) {
+        await writer.write(failedLine(conv, "not-reached"));
+        run.failed += 1;
+      }
+      await writer.close();
+    } catch (e) {
+      throw stopped || e; // no file, so none of these chats is remembered as saved
+    }
+    const msg =
+      (stopped ? `STOPPED EARLY (${stopped.message}). ` : "Done. ") +
+      `${run.written.length} saved in this file, ${run.skipped} skipped (saved earlier), ` +
+      `${run.failed} failed, of ${run.total} chats in the list (writer: ${writer.mode}). ` +
+      "Run 'gemini-export --verify' on the file.";
+    logInfo(msg);
+    button.textContent = stopped ? "GCE: stopped early" : `GCE: done (${run.failed} fail)`;
+
+    // Only chats that are on disk may be skipped next time.
+    const rememberWritten = () => {
+      for (const id of run.written) savedIds.add(id);
+      persistSavedIds(savedIds);
+    };
+    if (writer.mode === "stream" || run.written.length === 0) {
+      rememberWritten(); // close() has put the file in place
+      alert(msg);
+      return;
+    }
+    // The page cannot see whether a download arrived, so the user has to say. Chrome answers
+    // "no" by itself, without showing the question, while another tab or window is in front.
+    await sleep(1500); // let the browser show the download first
+    while (!document.hasFocus()) await sleep(500);
+    const arrived = confirm(
+      `${msg}\n\nIs ${fileName} in your downloads?\n` +
+        "OK = yes, skip these chats next time.\n" +
+        "Cancel = no, export them again next time."
+    );
+    if (arrived) rememberWritten();
+  }
+
+  // Loads the chat list and writes every conversation that is not in savedIds. The counts
+  // go into `run`, so that runExport() still has them when this throws halfway.
+  async function captureAll(button, savedIds, writer, run) {
     button.textContent = "GCE: loading list...";
     const conversations = await harvestConversations(button);
     if (conversations.length === 0) {
@@ -412,47 +542,39 @@
       );
     }
     logInfo(`Found ${conversations.length} conversations.`);
+    run.total = conversations.length;
+    run.todo = conversations.slice();
 
-    const savedIds = loadSavedIds();
-    const writer = await makeWriter();
     const bodyHashes = new Map(); // hash -> count, for the live dup audit
 
     let done = 0;
-    let failed = 0;
-    let skipped = 0;
-    let prevFirstPrompt = "";
+    let prevTurns = []; // of the last saved conversation
     let prevBodyHash = "";
 
     for (const conv of conversations) {
       done += 1;
       if (savedIds.has(conv.id)) {
-        skipped += 1;
+        run.todo.shift();
+        run.skipped += 1;
         button.textContent = `GCE: ${done}/${conversations.length} (skip)`;
         continue;
       }
 
-      const navigated = await navigateTo(conv);
-      const verdict = navigated
-        ? await waitForRender(conv.id, prevFirstPrompt)
+      const onScreen = await navigateTo(conv);
+      const verdict = onScreen
+        ? await waitForRender(conv.id, [prevTurns, onScreen])
         : { ok: false, reason: "no-anchor", stable: false };
 
       if (!verdict.ok) {
-        failed += 1;
         logWarn(`FAILED #${done} ${conv.id} (${conv.title}): ${verdict.reason}`);
-        await writer.write(
-          JSON.stringify({
-            id: conv.id,
-            title: conv.title,
-            turns: [],
-            source: "scraper",
-            flags: ["failed", verdict.reason],
-          }) + "\n"
-        );
-        button.textContent = `GCE: ${done}/${conversations.length} (FAIL ${failed})`;
+        await writer.write(failedLine(conv, verdict.reason));
+        run.todo.shift();
+        run.failed += 1;
+        button.textContent = `GCE: ${done}/${conversations.length} (FAIL ${run.failed})`;
         continue;
       }
 
-      const scraped = scrapeCurrent();
+      let scraped = scrapeCurrent();
       let bodyText = scraped.turns
         .map((t) => `${t.role}: ${t.text.trim()}`)
         .join("\n")
@@ -463,25 +585,18 @@
       if (bodyHash === prevBodyHash && bodyText) {
         logWarn(`Duplicate body for ${conv.id}; retrying once...`);
         await sleep(CONFIG.pollIntervalMs * 2);
-        const retry = scrapeCurrent();
-        bodyText = retry.turns
+        scraped = scrapeCurrent(); // what is saved below has to be what was checked here
+        bodyText = scraped.turns
           .map((t) => `${t.role}: ${t.text.trim()}`)
           .join("\n")
           .trim();
         bodyHash = await sha256Hex(bodyText);
         if (bodyHash === prevBodyHash) {
-          failed += 1;
           logWarn(`STILL duplicate for ${conv.id}; marking FAILED (not saving stub).`);
-          await writer.write(
-            JSON.stringify({
-              id: conv.id,
-              title: conv.title,
-              turns: [],
-              source: "scraper",
-              flags: ["failed", "duplicate-body"],
-            }) + "\n"
-          );
-          button.textContent = `GCE: ${done}/${conversations.length} (FAIL ${failed})`;
+          await writer.write(failedLine(conv, "duplicate-body"));
+          run.todo.shift();
+          run.failed += 1;
+          button.textContent = `GCE: ${done}/${conversations.length} (FAIL ${run.failed})`;
           continue;
         }
       }
@@ -498,16 +613,16 @@
       );
 
       bodyHashes.set(bodyHash, (bodyHashes.get(bodyHash) || 0) + 1);
-      savedIds.add(conv.id);
-      persistSavedIds(savedIds);
-      prevFirstPrompt = firstUserPrompt(scraped.turns) || prevFirstPrompt;
+      run.todo.shift();
+      run.written.push(conv.id);
+      if (firstUserPrompt(scraped.turns)) prevTurns = scraped.turns;
       prevBodyHash = bodyHash;
 
       // Live duplicate-ratio audit.
       const dupCount = Array.from(bodyHashes.values())
         .filter((n) => n > 1)
         .reduce((a, n) => a + n, 0);
-      const ratio = dupCount / Math.max(1, savedIds.size);
+      const ratio = dupCount / run.written.length;
       if (ratio > CONFIG.dupRatioWarn) {
         logWarn(
           `Duplicate-body ratio ${(ratio * 100).toFixed(1)}% - inspect output; ` +
@@ -517,14 +632,6 @@
 
       button.textContent = `GCE: ${done}/${conversations.length}`;
     }
-
-    await writer.close();
-    const msg =
-      `Done. ${savedIds.size} saved, ${skipped} skipped, ${failed} failed ` +
-      `(writer: ${writer.mode}). Run 'gemini-export --verify' on the file.`;
-    logInfo(msg);
-    button.textContent = `GCE: done (${failed} fail)`;
-    alert(msg);
   }
 
   // --------------------------------------------------------------------- UI

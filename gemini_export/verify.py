@@ -16,9 +16,13 @@ reported "zero errors" while silently re-saving one stale conversation body into
   body is the exact shape of the stale-page bug ("from #190 onward").
 * **Duplicate / missing ids**, and (optionally) completeness against an expected
   id set (e.g. the sidebar link list, or a Takeout export).
+* **Flags set upstream** — a chat the scraper marked ``failed`` has no content, and
+  the legacy parser flags damage to the file itself. Either one FAILS the export.
 
 Empty / image-only bodies are reported as warnings, not failures: a model reply
 that is only an image legitimately has no text and must not be mistaken for corruption.
+Takeout chats without a reply are only counted: two chats that both consist of the
+prompt "continue" are normal there, not a stale page.
 
 All console output is ASCII-only so it is safe on a Windows code page.
 """
@@ -60,6 +64,9 @@ class VerifyReport:
     dominant_stub: DuplicateGroup | None
     contiguous_corruption: dict | None
     missing_ids: list[str]
+    failed_count: int  # marked "failed" by the scraper: no content was captured
+    needs_review_count: int  # saved by the scraper with a doubt whether the text is right
+    prompt_only_count: int  # Takeout chats without a reply, not compared with each other
     failures: list[str]
     warnings: list[str]
     passed: bool
@@ -68,19 +75,34 @@ class VerifyReport:
         return asdict(self)
 
 
+def _is_prompt_only(conv: Conversation) -> bool:
+    """True for a Takeout conversation that came without any model reply."""
+    return conv.source == "takeout" and conv.is_body_empty()
+
+
+def _is_comparable(conv: Conversation) -> bool:
+    """True when an identical body in another conversation would mean corruption."""
+    return bool(conv.body_text().strip()) and not _is_prompt_only(conv)
+
+
+def _examples(ids: list[str]) -> str:
+    """The first few ids for a message: enough to find the conversations."""
+    return f"(e.g. {', '.join(ids[:3])})"
+
+
 def _longest_same_body_run(convs: list[Conversation], min_run: int) -> dict | None:
     """Find the longest run of consecutive conversations sharing one body hash."""
     best: dict | None = None
     i, n = 0, len(convs)
     while i < n:
-        if not convs[i].body_text().strip():
+        if not _is_comparable(convs[i]):
             i += 1
             continue
         h = convs[i].body_hash()
         j = i
         while (
             j + 1 < n
-            and convs[j + 1].body_text().strip()
+            and _is_comparable(convs[j + 1])
             and convs[j + 1].body_hash() == h
         ):
             j += 1
@@ -118,14 +140,28 @@ def verify_conversations(
     duplicate_ids = sorted(i for i, n in id_counts.items() if n > 1)
     unique_titles = len({c.title for c in convs})
 
+    def flagged(flag: str) -> list[str]:
+        """Ids of the conversations that carry a flag from the scraper or a parser."""
+        return [c.id for c in convs if flag in c.flags]
+
+    failed_ids = flagged("failed")
+    needs_review_ids = flagged("needs-review")
+    undecodable_ids = flagged("undecodable-text")
+    broken_header_ids = flagged("broken-header")
+
     by_hash: dict[str, list[Conversation]] = defaultdict(list)
-    model_empty = 0  # conversations whose model reply is empty (image-only)
+    model_empty = 0  # conversations whose model reply is empty, for whatever reason
+    prompt_only = 0  # ... because Takeout did not include one
+    image_only = 0  # ... although the chat was captured (image-only reply)
     for c in convs:
         if c.is_body_empty():
             model_empty += 1
-        if not c.body_text().strip():
-            continue  # nothing at all to hash (defensive; user prompt usually present)
-        by_hash[c.body_hash()].append(c)
+            if _is_prompt_only(c):
+                prompt_only += 1
+            elif "failed" not in c.flags:
+                image_only += 1
+        if _is_comparable(c):
+            by_hash[c.body_hash()].append(c)
     nonempty = total - model_empty
 
     groups: list[DuplicateGroup] = []
@@ -160,7 +196,23 @@ def verify_conversations(
     if duplicate_ids:
         failures.append(
             f"{len(duplicate_ids)} conversation id(s) appear more than once "
-            f"(e.g. {', '.join(duplicate_ids[:3])})"
+            f"{_examples(duplicate_ids)}"
+        )
+    if failed_ids:
+        failures.append(
+            f"{len(failed_ids)} conversation(s) were marked failed by the scraper and have "
+            f"no content {_examples(failed_ids)} - capture them again"
+        )
+    if undecodable_ids:
+        failures.append(
+            f"{len(undecodable_ids)} conversation(s) contain bytes that are not UTF-8 text "
+            f"{_examples(undecodable_ids)} - the file is damaged or in another encoding"
+        )
+    if broken_header_ids:
+        failures.append(
+            f"{len(broken_header_ids)} conversation(s) are next to a damaged header "
+            f"{_examples(broken_header_ids)} - the file was cut off or edited there, and "
+            "the text of at least one other conversation was merged into them or lost"
         )
     if dup_ratio > dup_ratio_fail:
         failures.append(
@@ -183,10 +235,21 @@ def verify_conversations(
         failures.append(
             f"{len(missing_ids)} expected conversation id(s) are missing from the export"
         )
-    if model_empty:
+    if needs_review_ids:
         warnings.append(
-            f"{model_empty} conversation(s) have no model text "
+            f"{len(needs_review_ids)} conversation(s) have the flag needs-review "
+            f"{_examples(needs_review_ids)}: the page was still changing, or it started like "
+            "the chat before - compare them with the original chats"
+        )
+    if image_only:
+        warnings.append(
+            f"{image_only} conversation(s) have no model text "
             "(image-only replies or empties)"
+        )
+    if prompt_only:
+        warnings.append(
+            f"{prompt_only} Takeout conversation(s) hold only your prompts, no reply "
+            "(not checked for duplicates)"
         )
 
     return VerifyReport(
@@ -203,6 +266,9 @@ def verify_conversations(
         dominant_stub=dominant,
         contiguous_corruption=contiguous,
         missing_ids=missing_ids,
+        failed_count=len(failed_ids),
+        needs_review_count=len(needs_review_ids),
+        prompt_only_count=prompt_only,
         failures=failures,
         warnings=warnings,
         passed=not failures,

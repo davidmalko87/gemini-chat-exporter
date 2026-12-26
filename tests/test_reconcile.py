@@ -35,6 +35,19 @@ def test_reconcile_marks_recoverable_and_unrecoverable():
     assert rep["only_in_scraper"] == ["dup2", "real1"]
 
 
+def test_reconcile_lists_chats_the_scraper_marked_failed():
+    scraper = [
+        Conversation("ok", "ok", [Turn(ROLE_USER, "q"), Turn(ROLE_MODEL, "a")]),
+        Conversation("lost1", "l1", [], flags=["failed", "timeout-unverified"]),
+        Conversation("lost2", "l2", [], flags=["failed", "no-anchor"]),
+    ]
+    takeout = [Conversation("lost1", "l1", [Turn(ROLE_USER, "q1"), Turn(ROLE_MODEL, "a1")])]
+    rep = reconcile(scraper, takeout)
+    assert [r["id"] for r in rep["recoverable_from_takeout"]] == ["lost1"]
+    assert [r["id"] for r in rep["corrupt_not_in_takeout"]] == ["lost2"]
+    assert rep["corrupt_in_scraper"] == 2
+
+
 def test_reconcile_clean_scraper_has_no_corruption():
     scraper = [
         Conversation("a", "a", [Turn(ROLE_USER, "qa"), Turn(ROLE_MODEL, "ans-a")]),
